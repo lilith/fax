@@ -145,7 +145,7 @@ fn load_corpus(root: &Path) -> Vec<Fixture> {
     fixtures
 }
 
-fn options(fixture: &Fixture) -> DecodeOptions {
+fn options(fixture: &Fixture) -> DecodeOptions<'static> {
     DecodeOptions::new(EncodingMode::Group4, fixture.width)
 }
 

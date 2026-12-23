@@ -7,7 +7,7 @@
 
 use core::convert::{Infallible, TryFrom, TryInto};
 
-use super::{Error, Stop, StopCheck};
+use super::{Error, StopSource};
 
 /// Check cooperative cancellation every 4,096 bytes pulled from the input
 /// source (~0.1–0.5 ms of CCITT decoding), keeping inner-loop overhead
@@ -20,7 +20,7 @@ const STOP_CHECK_BYTE_MASK: u64 = 4095;
 ///
 /// Enables 64-bit bulk refills (`u64::from_be_bytes` / `u64::from_le_bytes`)
 /// with zero `unsafe` code while preserving exact [`super::Decoder::bytes_used`],
-/// [`super::Limits::max_input_bytes`], and [`StopCheck`] semantics.
+/// [`super::Limits::max_input_bytes`], and cancellation semantics.
 #[derive(Debug)]
 pub struct SliceInput<'a> {
     data: &'a [u8],
@@ -127,6 +127,7 @@ pub(super) struct UnifiedReader<R> {
     /// Number of valid bits currently held in `buf` (`0..=64`).
     pub(super) valid: u8,
     mode: RefillMode,
+    check_refills: bool,
     pub(super) trailing_zeros: u64,
     pub(super) track_trailing_zeros: bool,
     reverse_bits: bool,
@@ -145,10 +146,12 @@ impl<R: ByteSource> UnifiedReader<R> {
         max_bytes: Option<usize>,
         track_trailing_zeros: bool,
         allow_24bit_lookahead: bool,
-        stop: &impl Stop,
+        stop: &StopSource<'_>,
         prefill: bool,
     ) -> Result<Self, Error<R::Error>> {
-        let mode = if allow_24bit_lookahead && max_bytes.is_none() && !stop.may_stop() {
+        // Avoid a virtual call to may_stop for every eight-byte slice refill.
+        let check_refills = stop.as_stop().may_stop();
+        let mode = if allow_24bit_lookahead && max_bytes.is_none() && !check_refills {
             if reverse_bits {
                 RefillMode::FastLsb
             } else {
@@ -162,6 +165,7 @@ impl<R: ByteSource> UnifiedReader<R> {
             buf: 0,
             valid: 0,
             mode,
+            check_refills,
             trailing_zeros: 0,
             track_trailing_zeros,
             reverse_bits,
@@ -173,7 +177,7 @@ impl<R: ByteSource> UnifiedReader<R> {
             saw_byte_past_budget: false,
         };
         if prefill {
-            reader.fill_to(16, &StopCheck::none())?;
+            reader.fill_to(16, &StopSource::none())?;
         }
         Ok(reader)
     }
@@ -199,7 +203,7 @@ impl<R: ByteSource> UnifiedReader<R> {
     pub(super) fn fill_to(
         &mut self,
         min_bits: u8,
-        stop: &impl Stop,
+        stop: &StopSource<'_>,
     ) -> Result<(), Error<R::Error>> {
         if self.valid >= min_bits {
             return Ok(());
@@ -251,14 +255,14 @@ impl<R: ByteSource> UnifiedReader<R> {
     }
 
     /// Inline 8-byte bulk refill for `SliceInput` under `RefillMode::Checked`
-    /// (`max_input_bytes` and/or `StopCheck` active).
+    /// (`max_input_bytes` and/or cancellation active).
     ///
     /// Runs whenever 8 bytes stay strictly inside `max_bytes` and strictly
-    /// before the next 4,096-byte `StopCheck` boundary; falls back to the
+    /// before the next 4,096-byte cancellation boundary; falls back to the
     /// byte-by-byte loop at the exact 4,096-byte cadence and within the final
     /// 7 bytes of `max_bytes` or EOF.
     #[inline(always)]
-    fn try_fill_checked_slice(&mut self, valid: u8, stop: &impl Stop) -> Option<(u64, u8)> {
+    fn try_fill_checked_slice(&mut self, valid: u8) -> Option<(u64, u8)> {
         let byte_pos = self.bytes_read - u64::from((valid + 7) >> 3);
         let end_pos = byte_pos.checked_add(8)?;
         if let Some(max) = self.max_bytes {
@@ -266,7 +270,7 @@ impl<R: ByteSource> UnifiedReader<R> {
                 return None;
             }
         }
-        if stop.may_stop() {
+        if self.check_refills {
             let next_stop =
                 (self.bytes_read & !STOP_CHECK_BYTE_MASK).saturating_add(STOP_CHECK_BYTE_MASK + 1);
             if end_pos >= next_stop {
@@ -294,14 +298,14 @@ impl<R: ByteSource> UnifiedReader<R> {
         &mut self,
         buf: u64,
         valid: u8,
-        stop: &impl Stop,
+        stop: &StopSource<'_>,
     ) -> Result<(u64, u8), Error<R::Error>> {
         match self.mode {
             RefillMode::FastMsb => self.fill_fast::<false>(buf, valid, 24),
             RefillMode::FastLsb => self.fill_fast::<true>(buf, valid, 24),
             RefillMode::Checked => {
                 if R::IS_SLICE && !self.eof && !self.budget_blocked {
-                    if let Some(res) = self.try_fill_checked_slice(valid, stop) {
+                    if let Some(res) = self.try_fill_checked_slice(valid) {
                         return Ok(res);
                     }
                 }
@@ -316,7 +320,7 @@ impl<R: ByteSource> UnifiedReader<R> {
         &mut self,
         buf: u64,
         valid: u8,
-        stop: &impl Stop,
+        stop: &StopSource<'_>,
     ) -> Result<(u64, u8), Error<R::Error>> {
         self.buf = buf;
         self.valid = valid;
@@ -324,7 +328,7 @@ impl<R: ByteSource> UnifiedReader<R> {
         Ok((self.buf, self.valid))
     }
 
-    fn fill_slow(&mut self, min_bits: u8, stop: &impl Stop) -> Result<(), Error<R::Error>> {
+    fn fill_slow(&mut self, min_bits: u8, stop: &StopSource<'_>) -> Result<(), Error<R::Error>> {
         if self.eof || self.budget_blocked {
             return Ok(());
         }
@@ -400,7 +404,7 @@ impl<R: ByteSource> UnifiedReader<R> {
     pub(super) fn peek_u32(
         &mut self,
         bits: u8,
-        stop: &impl Stop,
+        stop: &StopSource<'_>,
     ) -> Result<Option<u32>, Error<R::Error>> {
         debug_assert!(bits > 0 && bits <= 32);
         self.fill_to(bits, stop)?;
@@ -446,13 +450,13 @@ impl<R: ByteSource> UnifiedReader<R> {
     pub(super) fn consume_checked(
         &mut self,
         bits: u8,
-        stop: &impl Stop,
+        stop: &StopSource<'_>,
     ) -> Result<(), Error<R::Error>> {
         self.consume_no_fill(bits);
         self.fill_to(16, stop)
     }
 
-    pub(super) fn align_to_byte(&mut self, stop: &impl Stop) -> Result<(), Error<R::Error>> {
+    pub(super) fn align_to_byte(&mut self, stop: &StopSource<'_>) -> Result<(), Error<R::Error>> {
         let n = self.bits_to_byte_boundary();
         if n > 0 {
             self.consume_checked(n, stop)?;
@@ -519,7 +523,7 @@ impl<R: ByteSource> UnifiedReader<R> {
 
     /// True when the underlying source has genuinely reached EOF and no `1`
     /// bits remain in the buffered tail (including multi-byte zero tails).
-    pub(super) fn at_clean_eof(&mut self, stop: &impl Stop) -> Result<bool, Error<R::Error>> {
+    pub(super) fn at_clean_eof(&mut self, stop: &StopSource<'_>) -> Result<bool, Error<R::Error>> {
         if !self.buffered_bits_all_zero() {
             return Ok(false);
         }
@@ -590,20 +594,23 @@ impl<R: ByteSource> UnifiedReader<R> {
     }
 
     /// Skip zero fill bits and consume an EOL marker (`>= 11` zero bits followed by `1`).
-    pub(super) fn skip_to_eol(&mut self, stop: &impl Stop) -> Result<(), Error<R::Error>> {
+    pub(super) fn skip_to_eol(&mut self, stop: &StopSource<'_>) -> Result<(), Error<R::Error>> {
         self.skip_to_eol_inner(true, stop)
     }
 
     /// Like [`UnifiedReader::skip_to_eol`], but does not prefetch past the
     /// terminating `1` bit (used for the final EOL of an RTC).
-    pub(super) fn skip_to_eol_no_fill(&mut self, stop: &impl Stop) -> Result<(), Error<R::Error>> {
+    pub(super) fn skip_to_eol_no_fill(
+        &mut self,
+        stop: &StopSource<'_>,
+    ) -> Result<(), Error<R::Error>> {
         self.skip_to_eol_inner(false, stop)
     }
 
     fn skip_to_eol_inner(
         &mut self,
         fill_after_end: bool,
-        stop: &impl Stop,
+        stop: &StopSource<'_>,
     ) -> Result<(), Error<R::Error>> {
         let mut zeros: u64 = 0;
         loop {
@@ -633,7 +640,7 @@ impl<R: ByteSource> UnifiedReader<R> {
 
     /// Scan forward through damaged row bits until an EOL (`>= 11` zeros + `1`)
     /// is found and consumed, strictly honoring `max_input_bytes`.
-    pub(super) fn resync_to_eol(&mut self, stop: &impl Stop) -> Result<(), Error<R::Error>> {
+    pub(super) fn resync_to_eol(&mut self, stop: &StopSource<'_>) -> Result<(), Error<R::Error>> {
         let mut zeros: u64 = self.trailing_zeros;
         loop {
             if self.valid == 0 {

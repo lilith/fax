@@ -141,29 +141,32 @@ fn decode_pdf_ccitt(
 
 ### Borrow a cancellation token
 
-Both `DecodeOptions::with_stop` and `EncodeOptions::with_stop` accept a closure
-that returns `Result<(), StopReason>`. The closure can borrow a token for
-the duration of the job without allocating or cloning it.
+Both `DecodeOptions` and `EncodeOptions` accept a shared reference through
+`with_borrowed_stop`. A `Sync` closure can borrow a job-local token without allocating
+or cloning it. The codec stores a `&dyn Stop`, so different callback types
+share the same decoder and encoder code.
 
 ```rust
-use fax::unified::{decode_slice, DecodeOptions, Error, StopReason};
+use fax::unified::{decode_slice, DecodeOptions, Error, Stop};
 
 fn decode_strip(
     data: &[u8],
     width: u32,
     rows: u32,
-    check: &dyn Fn() -> Result<(), StopReason>,
+    check: &dyn Stop,
     emit: impl FnMut(&[u32]),
 ) -> Result<(), Error> {
-    let options = DecodeOptions::tiff_group4(width, rows).with_stop(check);
+    let options = DecodeOptions::tiff_group4(width, rows).with_borrowed_stop(check);
     decode_slice(data, options, emit)
 }
 ```
 
-Use `StopCheck` for an owned, cloneable handle. You can also pass
-`&StopCheck` to either builder. Both paths preserve `Cancelled` and
+Use `with_stop(StopCheck)` for an owned, cloneable handle. You can also pass
+`&StopCheck` to `with_borrowed_stop`. Both paths preserve `Cancelled` and
 `TimedOut`. When bridging another cancellation API, map each error
-to the corresponding reason.
+to the corresponding reason. If you store owned options in a struct, use
+`DecodeOptions<'static>` or `EncodeOptions<'static>`. You can still attach
+a shorter borrow when starting a job.
 
 ### Format-to-options cheat sheet
 

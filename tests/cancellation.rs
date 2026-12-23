@@ -256,7 +256,6 @@ fn stop_reason_converts_and_displays() {
 
 #[test]
 fn borrowed_stop_reaches_slice_and_iterator_refills() {
-    use std::cell::Cell;
     let encoded = fax::encoder::encode_packed(
         &[0x55; 2000],
         1,
@@ -265,12 +264,11 @@ fn borrowed_stop_reaches_slice_and_iterator_refills() {
     .unwrap();
     assert!(encoded.len() > 4096);
     for reason in [StopReason::Cancelled, StopReason::TimedOut] {
-        let calls = Cell::new(0);
+        let calls = AtomicUsize::new(0);
         // One-shot failure after construction and row entry. Neither the
         // callback nor its stack-local state needs an Arc or a static lifetime.
         let check = || {
-            let n = calls.get();
-            calls.set(n + 1);
+            let n = calls.fetch_add(1, Ordering::Relaxed);
             if n == 2 {
                 Err(reason)
             } else {
@@ -279,7 +277,7 @@ fn borrowed_stop_reaches_slice_and_iterator_refills() {
         };
         let options = DecodeOptions::tiff_group4(16_000, 1)
             .with_limits(None)
-            .with_stop(check)
+            .with_borrowed_stop(&check)
             .with_msb_first(true);
         let mut slice = Decoder::from_slice(&encoded, options.clone()).unwrap();
         for _ in 0..2 {
@@ -287,12 +285,12 @@ fn borrowed_stop_reaches_slice_and_iterator_refills() {
             assert_eq!(slice.bytes_loaded(), 4096);
             assert_eq!(slice.lines_decoded(), 0);
         }
-        assert_eq!(calls.replace(0), 3);
+        assert_eq!(calls.swap(0, Ordering::Relaxed), 3);
         let mut iter =
             Decoder::new(encoded.iter().copied().map(Ok::<_, Infallible>), options).unwrap();
         assert!(matches!(iter.next_row(), Err(Error::Stopped(r)) if r == reason));
         assert_eq!(iter.bytes_loaded(), 4096);
-        assert_eq!(calls.get(), 3);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
     }
 }
 
@@ -300,22 +298,27 @@ fn borrowed_stop_reaches_slice_and_iterator_refills() {
 fn borrowed_job_can_stop_before_input_and_at_encoder_finish() {
     use fax::encoder::{encode_packed, EncodeError, EncodeOptions, Group4Encoder};
     use fax::unified::decode_slice;
-    use std::cell::Cell;
     for reason in [StopReason::Cancelled, StopReason::TimedOut] {
-        let flag = Cell::new(false);
-        let check = || if flag.get() { Err(reason) } else { Ok(()) };
-        let job: &dyn Fn() -> Result<(), StopReason> = &check;
+        let flag = AtomicBool::new(false);
+        let check = || {
+            if flag.load(Ordering::Relaxed) {
+                Err(reason)
+            } else {
+                Ok(())
+            }
+        };
+        let job: &dyn fax::unified::Stop = &check;
         let options = EncodeOptions::tiff_group4(8)
-            .with_stop(job)
+            .with_borrowed_stop(job)
             .with_msb_first(true);
         let data = encode_packed(&[0xaa, 0x55], 2, options.clone()).unwrap();
         let mut enc = Group4Encoder::with_buffer(vec![42], options.clone()).unwrap();
         enc.encode_packed_row(&[0xaa]).unwrap();
         let mut rows = 0;
-        let decode_opts = DecodeOptions::tiff_group4(8, 2).with_stop(job);
+        let decode_opts = DecodeOptions::tiff_group4(8, 2).with_borrowed_stop(job);
         let result = decode_slice(&data, decode_opts.clone(), |_| {
             rows += 1;
-            flag.set(true);
+            flag.store(true, Ordering::Relaxed);
         });
         assert!(matches!(result, Err(Error::Stopped(r)) if r == reason));
         assert_eq!(rows, 1);
@@ -336,18 +339,76 @@ fn borrowed_job_can_stop_before_input_and_at_encoder_finish() {
 #[test]
 fn owned_handle_can_be_borrowed_and_reused() {
     use fax::encoder::{encode_packed, EncodeError, EncodeOptions};
-    use fax::unified::{decode_slice, Stop};
+    use fax::unified::decode_slice;
     let stop = StopCheck::new(|| Err(StopReason::TimedOut));
-    let opts = DecodeOptions::pdf(-1, 8).with_stop(&stop);
+    let opts = DecodeOptions::pdf(-1, 8).with_borrowed_stop(&stop);
     assert!(matches!(
         decode_slice(&[], opts, |_| unreachable!()),
         Err(Error::Stopped(StopReason::TimedOut))
     ));
     assert_eq!(
-        encode_packed(&[0], 1, EncodeOptions::pdf(8).with_stop(&stop)),
+        encode_packed(&[0], 1, EncodeOptions::pdf(8).with_borrowed_stop(&stop)),
         Err(EncodeError::Stopped(StopReason::TimedOut))
     );
     let owned: DecodeOptions = DecodeOptions::pdf(-1, 8).with_stop(stop);
     assert_eq!(owned.stop().check(), Err(StopReason::TimedOut));
-    assert!(!Stop::may_stop(&&StopCheck::none()));
+    assert!(!DecodeOptions::pdf(-1, 8)
+        .with_borrowed_stop(&StopCheck::none())
+        .stop()
+        .may_stop());
+}
+
+#[test]
+fn different_checks_share_one_codec_type() {
+    use fax::encoder::{EncodeOptions, Group4Encoder};
+    let flag = AtomicBool::new(false);
+    let cancel = || {
+        if flag.load(Ordering::Relaxed) {
+            Err(StopReason::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    let timeout = || {
+        if flag.load(Ordering::Relaxed) {
+            Err(StopReason::TimedOut)
+        } else {
+            Ok(())
+        }
+    };
+    let decode: DecodeOptions<'static> = DecodeOptions::tiff_group4(8, 1);
+    let encode: EncodeOptions<'static> = EncodeOptions::tiff_group4(8);
+    let decoders = [
+        Decoder::from_slice(&[0xff], decode.clone().with_borrowed_stop(&cancel)).unwrap(),
+        Decoder::from_slice(&[0xff], decode.clone().with_borrowed_stop(&timeout)).unwrap(),
+        Decoder::from_slice(&[0xff], decode).unwrap(),
+    ];
+    let encoders = [
+        Group4Encoder::new(encode.clone().with_borrowed_stop(&cancel)).unwrap(),
+        Group4Encoder::new(encode.clone().with_borrowed_stop(&timeout)).unwrap(),
+        Group4Encoder::new(encode).unwrap(),
+    ];
+    flag.store(true, Ordering::Relaxed);
+    let reasons = [
+        Err(StopReason::Cancelled),
+        Err(StopReason::TimedOut),
+        Ok(()),
+    ];
+    for ((mut decoder, mut encoder), expected) in
+        IntoIterator::into_iter(decoders).zip(encoders).zip(reasons)
+    {
+        assert_eq!(decoder.options().stop().check(), expected);
+        let decoded = decoder.next_row().map(|row| assert!(row.is_some()));
+        assert_eq!(
+            decoded.map_err(|e| match e {
+                Error::Stopped(r) => r,
+                _ => panic!("unexpected error"),
+            }),
+            expected
+        );
+        assert_eq!(
+            encoder.encode_packed_row(&[0]),
+            expected.map_err(fax::encoder::EncodeError::Stopped)
+        );
+    }
 }

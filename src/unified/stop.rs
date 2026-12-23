@@ -1,7 +1,7 @@
 //! Cooperative cancellation without a runtime dependency.
 //!
-//! Pass a closure directly to [`crate::unified::DecodeOptions::with_stop`] or
-//! [`crate::encoder::EncodeOptions::with_stop`] to borrow job-local state.
+//! Pass a reference to [`crate::unified::DecodeOptions::with_borrowed_stop`] or
+//! [`crate::encoder::EncodeOptions::with_borrowed_stop`] to borrow job-local state.
 //! Use [`StopCheck`] for shared, owned cancellation or the default no-op.
 //!
 //! # Layout and cost
@@ -22,24 +22,26 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 /// A cooperative cancellation check for decoding and encoding.
 ///
-/// Any `Fn() -> Result<(), StopReason>` implements this trait, including a
-/// closure borrowing a caller's token. The codec stores it inline for the
-/// duration of the job. No allocation, `Clone`, or `'static` bound is needed.
-/// Pass a reference to the closure to share it across jobs.
+/// Use a shared reference to a closure or a [`StopCheck`] with
+/// [`crate::unified::DecodeOptions::with_borrowed_stop`] or
+/// [`crate::encoder::EncodeOptions::with_borrowed_stop`]. The codec stores
+/// the reference without allocating or requiring a `'static` callback.
+/// `Sync` lets the codec move to another thread within the borrow's scope.
 ///
 /// ```
 /// use fax::unified::{decode_slice, DecodeOptions, Error, StopReason};
-/// use std::cell::Cell;
+/// use std::sync::atomic::{AtomicBool, Ordering};
 ///
-/// let cancelled = Cell::new(false);
-/// let options = DecodeOptions::tiff_group4(8, 1).with_stop(|| {
-///     if cancelled.get() { Err(StopReason::Cancelled) } else { Ok(()) }
-/// });
-/// cancelled.set(true);
+/// let cancelled = AtomicBool::new(false);
+/// let check = || {
+///     if cancelled.load(Ordering::Relaxed) { Err(StopReason::Cancelled) } else { Ok(()) }
+/// };
+/// let options = DecodeOptions::tiff_group4(8, 1).with_borrowed_stop(&check);
+/// cancelled.store(true, Ordering::Relaxed);
 /// let result = decode_slice(&[], options, |_| unreachable!());
 /// assert!(matches!(result, Err(Error::Stopped(StopReason::Cancelled))));
 /// ```
-pub trait Stop {
+pub trait Stop: Sync {
     /// Return the reason to stop, or `Ok(())` to continue.
     fn check(&self) -> Result<(), StopReason>;
 
@@ -50,7 +52,7 @@ pub trait Stop {
     }
 }
 
-impl<F: Fn() -> Result<(), StopReason>> Stop for F {
+impl<F: Fn() -> Result<(), StopReason> + Sync> Stop for F {
     #[inline]
     fn check(&self) -> Result<(), StopReason> {
         self()
@@ -69,15 +71,41 @@ impl Stop for StopCheck {
     }
 }
 
-impl Stop for &StopCheck {
-    #[inline]
-    fn check(&self) -> Result<(), StopReason> {
-        StopCheck::check(self)
+// Erase the callback type before entering the codec. Keep the owned
+// variant concrete so the default no-op path still inlines.
+#[derive(Clone)]
+pub(crate) enum StopSource<'a> {
+    Owned(StopCheck),
+    Borrowed(&'a dyn Stop),
+}
+
+impl StopSource<'_> {
+    pub(crate) const fn none() -> Self {
+        Self::Owned(StopCheck::none())
+    }
+
+    pub(crate) fn as_stop(&self) -> &dyn Stop {
+        match self {
+            Self::Owned(stop) => stop,
+            Self::Borrowed(stop) => *stop,
+        }
     }
 
     #[inline]
-    fn may_stop(&self) -> bool {
-        StopCheck::may_stop(self)
+    pub(crate) fn check(&self) -> Result<(), StopReason> {
+        match self {
+            Self::Owned(stop) => stop.check(),
+            Self::Borrowed(stop) => stop.check(),
+        }
+    }
+}
+
+impl fmt::Debug for StopSource<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Owned(stop) => stop.fmt(f),
+            Self::Borrowed(_) => f.write_str("Borrowed(..)"),
+        }
     }
 }
 
@@ -87,10 +115,9 @@ impl Stop for &StopCheck {
 /// and bridgeable from any cancellation source (`enough`, `Arc<AtomicBool>`,
 /// `tokio_util::CancellationToken`, etc.) via a closure.
 ///
-/// Pass by value or by reference to [`crate::unified::DecodeOptions::with_stop`]
-/// or [`crate::encoder::EncodeOptions::with_stop`]. For a closure borrowing a
-/// local token, pass the closure directly as a [`Stop`]. Defaults to
-/// [`StopCheck::none()`] (zero allocations, zero overhead).
+/// Pass by value to [`crate::unified::DecodeOptions::with_stop`] or by
+/// reference to [`crate::unified::DecodeOptions::with_borrowed_stop`].
+/// The same methods are available on [`crate::encoder::EncodeOptions`].
 #[derive(Clone, Default)]
 pub struct StopCheck {
     inner: Option<Arc<dyn Fn() -> Result<(), StopReason> + Send + Sync>>,
