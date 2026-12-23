@@ -139,6 +139,32 @@ fn decode_pdf_ccitt(
 }
 ```
 
+### Borrow a cancellation token
+
+Both `DecodeOptions::with_stop` and `EncodeOptions::with_stop` accept a closure
+that returns `Result<(), StopReason>`. The closure can borrow a token for
+the duration of the job without allocating or cloning it.
+
+```rust
+use fax::unified::{decode_slice, DecodeOptions, Error, StopReason};
+
+fn decode_strip(
+    data: &[u8],
+    width: u32,
+    rows: u32,
+    check: &dyn Fn() -> Result<(), StopReason>,
+    emit: impl FnMut(&[u32]),
+) -> Result<(), Error> {
+    let options = DecodeOptions::tiff_group4(width, rows).with_stop(check);
+    decode_slice(data, options, emit)
+}
+```
+
+Use `StopCheck` for an owned, cloneable handle. You can also pass
+`&StopCheck` to either builder. Both paths preserve `Cancelled` and
+`TimedOut`. When bridging another cancellation API, map each error
+to the corresponding reason.
+
 ### Format-to-options cheat sheet
 
 For all three TIFF constructors below, pass the strip's actual height as

@@ -7,7 +7,7 @@ use super::tables::{
     BLACK_EXT, BLACK_MAIN, EOL, EXTENSION, MODE_EXTENSION, MODE_HORIZONTAL, MODE_LUT, MODE_PASS,
     SUBTABLE, WHITE_EXT, WHITE_MAIN,
 };
-use super::{Error, StopCheck};
+use super::{Error, Stop};
 
 #[inline(always)]
 fn shl_clamped(buf: u64, n: u8) -> u64 {
@@ -90,7 +90,7 @@ fn decode_run<const BLACK: bool, const ALLOW_1D_EXT: bool, const TRACK_TZ: bool,
     mut valid: u8,
     tz: &mut u64,
     max_run: u32,
-    stop: &StopCheck,
+    stop: &impl Stop,
 ) -> RunResult<R::Error>
 where
     R: ByteSource,
@@ -161,7 +161,7 @@ pub(super) fn decode_1d_line<R: ByteSource>(
     reader: &mut UnifiedReader<R>,
     current: &mut Vec<u32>,
     width: u32,
-    stop: &StopCheck,
+    stop: &impl Stop,
 ) -> Result<(), Error<R::Error>> {
     if reader.track_trailing_zeros {
         decode_1d_line_inner::<true, R>(reader, current, width, stop)
@@ -174,7 +174,7 @@ fn decode_1d_line_inner<const TRACK_TZ: bool, R: ByteSource>(
     reader: &mut UnifiedReader<R>,
     current: &mut Vec<u32>,
     width: u32,
-    stop: &StopCheck,
+    stop: &impl Stop,
 ) -> Result<(), Error<R::Error>> {
     let mut buf = reader.buf;
     let mut valid = reader.valid;
@@ -284,7 +284,7 @@ pub(super) fn decode_2d_line<R: ByteSource>(
     current: &mut Vec<u32>,
     has_zero_run: &mut bool,
     width: u32,
-    stop: &StopCheck,
+    stop: &impl Stop,
 ) -> Result<(), Error<R::Error>> {
     *has_zero_run = false;
     if reader.track_trailing_zeros {
@@ -317,7 +317,7 @@ fn decode_2d_line_inner<const TRACK_TZ: bool, R: ByteSource>(
     current: &mut Vec<u32>,
     has_zero_run: &mut bool,
     width: u32,
-    stop: &StopCheck,
+    stop: &impl Stop,
 ) -> Result<(), Error<R::Error>> {
     let mut buf = reader.buf;
     let mut valid = reader.valid;

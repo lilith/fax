@@ -1,13 +1,8 @@
-//! Zero-dependency cooperative cancellation — owned, storable, clone-cheap.
+//! Cooperative cancellation without a runtime dependency.
 //!
-//! Follows the [`enough` zero-dep cancellation pattern](https://github.com/imazen/enough/blob/main/ZERO-DEP.md)
-//! so `fax` supports cooperative cancellation without adding any external
-//! dependency. [`StopCheck`] is an owned, `'static`, clone-cheap handle stored
-//! directly in [`crate::unified::DecodeOptions::with_stop`] (defaulting to
-//! [`StopCheck::none()`], which is zero-cost and non-allocating).
-//!
-//! Callers using `enough`, a raw `Arc<AtomicBool>`, `tokio_util::CancellationToken`,
-//! or any other source can bridge in a single closure.
+//! Pass a closure directly to [`crate::unified::DecodeOptions::with_stop`] or
+//! [`crate::encoder::EncodeOptions::with_stop`] to borrow job-local state.
+//! Use [`StopCheck`] for shared, owned cancellation or the default no-op.
 //!
 //! # Layout and cost
 //!
@@ -25,13 +20,76 @@ use alloc::sync::Arc;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+/// A cooperative cancellation check for decoding and encoding.
+///
+/// Any `Fn() -> Result<(), StopReason>` implements this trait, including a
+/// closure borrowing a caller's token. The codec stores it inline for the
+/// duration of the job. No allocation, `Clone`, or `'static` bound is needed.
+/// Pass a reference to the closure to share it across jobs.
+///
+/// ```
+/// use fax::unified::{decode_slice, DecodeOptions, Error, StopReason};
+/// use std::cell::Cell;
+///
+/// let cancelled = Cell::new(false);
+/// let options = DecodeOptions::tiff_group4(8, 1).with_stop(|| {
+///     if cancelled.get() { Err(StopReason::Cancelled) } else { Ok(()) }
+/// });
+/// cancelled.set(true);
+/// let result = decode_slice(&[], options, |_| unreachable!());
+/// assert!(matches!(result, Err(Error::Stopped(StopReason::Cancelled))));
+/// ```
+pub trait Stop {
+    /// Return the reason to stop, or `Ok(())` to continue.
+    fn check(&self) -> Result<(), StopReason>;
+
+    /// Return false only if `check` can never fail. The decoder may then
+    /// skip checks during input refills.
+    fn may_stop(&self) -> bool {
+        true
+    }
+}
+
+impl<F: Fn() -> Result<(), StopReason>> Stop for F {
+    #[inline]
+    fn check(&self) -> Result<(), StopReason> {
+        self()
+    }
+}
+
+impl Stop for StopCheck {
+    #[inline]
+    fn check(&self) -> Result<(), StopReason> {
+        StopCheck::check(self)
+    }
+
+    #[inline]
+    fn may_stop(&self) -> bool {
+        StopCheck::may_stop(self)
+    }
+}
+
+impl Stop for &StopCheck {
+    #[inline]
+    fn check(&self) -> Result<(), StopReason> {
+        StopCheck::check(self)
+    }
+
+    #[inline]
+    fn may_stop(&self) -> bool {
+        StopCheck::may_stop(self)
+    }
+}
+
 /// Owned cooperative-cancellation check.
 ///
 /// Clone-cheap (`Arc` refcount), storable (`'static`, no lifetime parameters),
 /// and bridgeable from any cancellation source (`enough`, `Arc<AtomicBool>`,
 /// `tokio_util::CancellationToken`, etc.) via a closure.
 ///
-/// Pass via [`crate::unified::DecodeOptions::with_stop`]. Defaults to
+/// Pass by value or by reference to [`crate::unified::DecodeOptions::with_stop`]
+/// or [`crate::encoder::EncodeOptions::with_stop`]. For a closure borrowing a
+/// local token, pass the closure directly as a [`Stop`]. Defaults to
 /// [`StopCheck::none()`] (zero allocations, zero overhead).
 #[derive(Clone, Default)]
 pub struct StopCheck {

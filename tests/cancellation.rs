@@ -253,3 +253,101 @@ fn stop_reason_converts_and_displays() {
     let err2: Error<Infallible> = StopReason::Cancelled.into();
     assert_eq!(format!("{}", err2), "operation cancelled");
 }
+
+#[test]
+fn borrowed_stop_reaches_slice_and_iterator_refills() {
+    use std::cell::Cell;
+    let encoded = fax::encoder::encode_packed(
+        &[0x55; 2000],
+        1,
+        fax::encoder::EncodeOptions::tiff_group4(16_000),
+    )
+    .unwrap();
+    assert!(encoded.len() > 4096);
+    for reason in [StopReason::Cancelled, StopReason::TimedOut] {
+        let calls = Cell::new(0);
+        // One-shot failure after construction and row entry. Neither the
+        // callback nor its stack-local state needs an Arc or a static lifetime.
+        let check = || {
+            let n = calls.get();
+            calls.set(n + 1);
+            if n == 2 {
+                Err(reason)
+            } else {
+                Ok(())
+            }
+        };
+        let options = DecodeOptions::tiff_group4(16_000, 1)
+            .with_limits(None)
+            .with_stop(check)
+            .with_msb_first(true);
+        let mut slice = Decoder::from_slice(&encoded, options.clone()).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(slice.next_row(), Err(Error::Stopped(r)) if r == reason));
+            assert_eq!(slice.bytes_loaded(), 4096);
+            assert_eq!(slice.lines_decoded(), 0);
+        }
+        assert_eq!(calls.replace(0), 3);
+        let mut iter =
+            Decoder::new(encoded.iter().copied().map(Ok::<_, Infallible>), options).unwrap();
+        assert!(matches!(iter.next_row(), Err(Error::Stopped(r)) if r == reason));
+        assert_eq!(iter.bytes_loaded(), 4096);
+        assert_eq!(calls.get(), 3);
+    }
+}
+
+#[test]
+fn borrowed_job_can_stop_before_input_and_at_encoder_finish() {
+    use fax::encoder::{encode_packed, EncodeError, EncodeOptions, Group4Encoder};
+    use fax::unified::decode_slice;
+    use std::cell::Cell;
+    for reason in [StopReason::Cancelled, StopReason::TimedOut] {
+        let flag = Cell::new(false);
+        let check = || if flag.get() { Err(reason) } else { Ok(()) };
+        let job: &dyn Fn() -> Result<(), StopReason> = &check;
+        let options = EncodeOptions::tiff_group4(8)
+            .with_stop(job)
+            .with_msb_first(true);
+        let data = encode_packed(&[0xaa, 0x55], 2, options.clone()).unwrap();
+        let mut enc = Group4Encoder::with_buffer(vec![42], options.clone()).unwrap();
+        enc.encode_packed_row(&[0xaa]).unwrap();
+        let mut rows = 0;
+        let decode_opts = DecodeOptions::tiff_group4(8, 2).with_stop(job);
+        let result = decode_slice(&data, decode_opts.clone(), |_| {
+            rows += 1;
+            flag.set(true);
+        });
+        assert!(matches!(result, Err(Error::Stopped(r)) if r == reason));
+        assert_eq!(rows, 1);
+        let input =
+            std::iter::from_fn(|| -> Option<u8> { panic!("input pulled after cancellation") });
+        let result = decode(input, decode_opts, |_| panic!("unexpected row"));
+        assert!(matches!(result, Err(Error::Stopped(r)) if r == reason));
+        assert_eq!(
+            encode_packed(&[0], 1, options),
+            Err(EncodeError::Stopped(reason))
+        );
+        let (buf, err) = enc.try_finish().unwrap_err();
+        assert_eq!(err, EncodeError::Stopped(reason));
+        assert_eq!(buf[0], 42);
+    }
+}
+
+#[test]
+fn owned_handle_can_be_borrowed_and_reused() {
+    use fax::encoder::{encode_packed, EncodeError, EncodeOptions};
+    use fax::unified::{decode_slice, Stop};
+    let stop = StopCheck::new(|| Err(StopReason::TimedOut));
+    let opts = DecodeOptions::pdf(-1, 8).with_stop(&stop);
+    assert!(matches!(
+        decode_slice(&[], opts, |_| unreachable!()),
+        Err(Error::Stopped(StopReason::TimedOut))
+    ));
+    assert_eq!(
+        encode_packed(&[0], 1, EncodeOptions::pdf(8).with_stop(&stop)),
+        Err(EncodeError::Stopped(StopReason::TimedOut))
+    );
+    let owned: DecodeOptions = DecodeOptions::pdf(-1, 8).with_stop(stop);
+    assert_eq!(owned.stop().check(), Err(StopReason::TimedOut));
+    assert!(!Stop::may_stop(&&StopCheck::none()));
+}

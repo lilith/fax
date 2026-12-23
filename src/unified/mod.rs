@@ -97,11 +97,11 @@ mod tables;
 pub use crate::decoder::pels;
 pub use crate::Color;
 pub use reader::{ByteSource, SliceInput};
-pub use stop::{StopCheck, StopReason};
+pub use stop::{Stop, StopCheck, StopReason};
 
 /// Convenience alias for an in-memory slice [`Decoder`] created via
 /// [`Decoder::from_slice`].
-pub type SliceDecoder<'a> = Decoder<SliceInput<'a>>;
+pub type SliceDecoder<'a, S = StopCheck> = Decoder<SliceInput<'a>, S>;
 
 use alloc::vec::Vec;
 use core::convert::Infallible;
@@ -131,7 +131,7 @@ pub enum Error<E = Infallible> {
     Unsupported,
     /// A configured resource limit in [`Limits`] was exceeded.
     LimitExceeded,
-    /// Decoding was stopped via [`StopCheck`].
+    /// The configured [`Stop`] requested cancellation or timed out.
     Stopped(StopReason),
 }
 
@@ -329,7 +329,7 @@ impl Default for Limits {
 /// assert_eq!(opts.columns(), 1728);
 /// ```
 #[derive(Clone, Debug)]
-pub struct DecodeOptions {
+pub struct DecodeOptions<S = StopCheck> {
     columns: u32,
     encoding: EncodingMode,
     termination: Termination,
@@ -341,7 +341,7 @@ pub struct DecodeOptions {
     damaged_rows_before_error: u32,
     msb_first: bool,
     limits: Option<Limits>,
-    stop: StopCheck,
+    stop: S,
 }
 
 /// TIFF 6.0 Section 11 `T4Options` (tag 292) bit 0: 2D Group 3 coding.
@@ -534,7 +534,9 @@ impl DecodeOptions {
         }
         Ok(Self::tiff_group4(columns, rows))
     }
+}
 
+impl<S> DecodeOptions<S> {
     /// Set how decoding terminates ([`Termination::Marker`],
     /// [`Termination::Height`], or [`Termination::Eof`]).
     #[must_use]
@@ -630,11 +632,25 @@ impl DecodeOptions {
         self
     }
 
-    /// Attach a cooperative cancellation [`StopCheck`].
+    /// Replace the cancellation check with an owned [`StopCheck`] or a
+    /// closure that can borrow local state. See [`Stop`] for an example.
+    /// Checked before reading input, before each row and during refills.
     #[must_use]
-    pub fn with_stop(mut self, stop: StopCheck) -> Self {
-        self.stop = stop;
-        self
+    pub fn with_stop<T: Stop>(self, stop: T) -> DecodeOptions<T> {
+        DecodeOptions {
+            columns: self.columns,
+            encoding: self.encoding,
+            termination: self.termination,
+            rows_are_byte_aligned: self.rows_are_byte_aligned,
+            end_of_line: self.end_of_line,
+            allow_eof: self.allow_eof,
+            black_is_1: self.black_is_1,
+            tail_bits: self.tail_bits,
+            damaged_rows_before_error: self.damaged_rows_before_error,
+            msb_first: self.msb_first,
+            limits: self.limits,
+            stop,
+        }
     }
 
     /// Image width in pixels.
@@ -698,7 +714,7 @@ impl DecodeOptions {
     }
 
     /// Configured cooperative cancellation check.
-    pub fn stop(&self) -> &StopCheck {
+    pub fn stop(&self) -> &S {
         &self.stop
     }
 
@@ -797,7 +813,7 @@ impl TerminalError {
 /// Use [`Decoder::from_slice`] (returns [`SliceDecoder`]) for an in-memory
 /// `&[u8]` buffer (64-bit bulk refills) or [`Decoder::new`] for a fallible byte
 /// iterator, then loop over [`Decoder::next_row`].
-pub struct Decoder<R> {
+pub struct Decoder<R, S = StopCheck> {
     reader: UnifiedReader<R>,
     reference: Vec<u32>,
     current: Vec<u32>,
@@ -805,7 +821,7 @@ pub struct Decoder<R> {
     /// zero-length run pairs so public transitions stay strictly canonical).
     canonical: Vec<u32>,
     ref_has_zero_run: bool,
-    options: DecodeOptions,
+    options: DecodeOptions<S>,
     lines_decoded: u32,
     pixels_emitted: u64,
     damaged_rows: u32,
@@ -816,12 +832,12 @@ pub struct Decoder<R> {
     terminal: Option<TerminalError>,
 }
 
-impl<'a> Decoder<SliceInput<'a>> {
+impl<'a, S: Stop> Decoder<SliceInput<'a>, S> {
     /// Create a decoder directly from an in-memory byte slice using safe 64-bit
     /// bulk refills (`u64::from_be_bytes` / `u64::from_le_bytes`).
     ///
     /// Preserves exact [`Decoder::bytes_used`], [`Limits::max_input_bytes`],
-    /// and [`StopCheck`] semantics. For a one-shot callback over `&[u8]`, see
+    /// and [`Stop`] semantics. For a one-shot callback over `&[u8]`, see
     /// [`decode_slice`].
     ///
     /// # Errors
@@ -829,12 +845,15 @@ impl<'a> Decoder<SliceInput<'a>> {
     /// - [`Error::Invalid`] if `options.columns() == 0`.
     /// - [`Error::LimitExceeded`] if `Termination::Height(rows)` has
     ///   `columns * rows > Limits::max_pixels()`.
-    pub fn from_slice(data: &'a [u8], options: DecodeOptions) -> Result<Self, Error<Infallible>> {
+    pub fn from_slice(
+        data: &'a [u8],
+        options: DecodeOptions<S>,
+    ) -> Result<Self, Error<Infallible>> {
         Self::from_source(SliceInput::new(data), options)
     }
 }
 
-impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
+impl<E, R: Iterator<Item = Result<u8, E>>, S: Stop> Decoder<R, S> {
     /// Create a decoder from any fallible byte iterator (for example
     /// `std::io::Read::bytes()`).
     ///
@@ -849,13 +868,13 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
     /// - [`Error::LimitExceeded`] if `Termination::Height(rows)` has
     ///   `columns * rows > Limits::max_pixels()`.
     /// - [`Error::Reader`] if `reader` returns an error during initial prefill.
-    pub fn new(reader: R, options: DecodeOptions) -> Result<Self, Error<E>> {
+    pub fn new(reader: R, options: DecodeOptions<S>) -> Result<Self, Error<E>> {
         Self::from_source(reader, options)
     }
 }
 
-impl<R: ByteSource> Decoder<R> {
-    fn from_source(reader: R, options: DecodeOptions) -> Result<Self, Error<R::Error>> {
+impl<R: ByteSource, S: Stop> Decoder<R, S> {
+    fn from_source(reader: R, options: DecodeOptions<S>) -> Result<Self, Error<R::Error>> {
         options.stop.check()?;
         if options.columns == 0 {
             return Err(Error::Invalid);
@@ -1343,7 +1362,7 @@ impl<R: ByteSource> Decoder<R> {
     }
 
     /// Inspect the active decoder options.
-    pub fn options(&self) -> &DecodeOptions {
+    pub fn options(&self) -> &DecodeOptions<S> {
         &self.options
     }
 
@@ -1514,9 +1533,9 @@ fn fill_black_span<const BLACK_IS_1: bool>(row: &mut [u8], start: usize, end: us
 /// strictly increasing and `< columns`, implicitly starting in white). Use
 /// [`Decoder::from_slice`] instead if you need early abort, [`Row::pack`], or
 /// [`Decoder::bytes_used`].
-pub fn decode_slice(
+pub fn decode_slice<S: Stop>(
     input: &[u8],
-    options: DecodeOptions,
+    options: DecodeOptions<S>,
     mut line_cb: impl FnMut(&[u32]),
 ) -> Result<(), Error<Infallible>> {
     let mut decoder = Decoder::from_slice(input, options)?;
@@ -1535,9 +1554,9 @@ pub fn decode_slice(
 /// [`Decoder::from_slice`]) for faster 64-bit bulk refills. Use [`Decoder::new`]
 /// directly if you need fallible I/O (`std::io::Read::bytes()`), early abort,
 /// or [`Decoder::bytes_used`].
-pub fn decode(
+pub fn decode<S: Stop>(
     input: impl Iterator<Item = u8>,
-    options: DecodeOptions,
+    options: DecodeOptions<S>,
     mut line_cb: impl FnMut(&[u32]),
 ) -> Result<(), Error<Infallible>> {
     let reader = input.map(Result::<u8, Infallible>::Ok);

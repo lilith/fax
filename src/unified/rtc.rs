@@ -1,7 +1,7 @@
 //! EOFB and Group 3 RTC marker detection helpers.
 
 use super::reader::{ByteSource, UnifiedReader};
-use super::{Error, StopCheck};
+use super::{Error, Stop};
 
 pub(super) const EOFB: u32 = 0x001001; // Two 12-bit EOL markers.
 pub(super) const RTC2D_PAIR_1: u32 = 0x0000_6003; // Two 13-bit (EOL + tag=1) markers.
@@ -19,7 +19,7 @@ pub(super) enum PrepareOutcome {
 pub(super) fn is_direct_g3_rtc<R: ByteSource>(
     reader: &mut UnifiedReader<R>,
     is_2d: bool,
-    stop: &StopCheck,
+    stop: &impl Stop,
 ) -> Result<bool, Error<R::Error>> {
     if reader.bits_to_byte_boundary() == 0 {
         return Ok(false);
@@ -49,7 +49,7 @@ pub(super) fn probe_and_consume_rtc<R: ByteSource>(
     is_2d: bool,
     allow_eof: bool,
     can_recover: bool,
-    stop: &StopCheck,
+    stop: &impl Stop,
 ) -> Result<PrepareOutcome, Error<R::Error>> {
     if is_2d {
         // Neither a 1D row (tag=1, max 7 leading zeros) nor a 2D row (tag=0,

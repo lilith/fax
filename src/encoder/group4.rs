@@ -4,7 +4,7 @@ use core::mem;
 
 use super::{find_b1_idx, HORIZONTAL_BITS, PASS_BITS, VERTICAL_BITS};
 use crate::maps::{black, white, EDFB_HALF};
-use crate::unified::{StopCheck, StopReason};
+use crate::unified::{Stop, StopCheck, StopReason};
 use crate::{Bits, Color};
 
 /// Error returned by [`Group4Encoder`] and [`encode_packed`].
@@ -33,7 +33,7 @@ pub enum EncodeError {
     /// Memory allocation failed while growing an internal transition or output
     /// buffer.
     OutOfMemory,
-    /// Stopped early by a [`StopCheck`].
+    /// The configured [`Stop`] requested cancellation or timed out.
     Stopped(StopReason),
 }
 
@@ -106,13 +106,13 @@ fn reserve_cold<T>(vec: &mut Vec<T>, additional: usize) -> Result<(), EncodeErro
 /// - [`EncodeOptions::jbig2_mmr`] for JBIG2 MMR generic regions (ITU-T T.88 /
 ///   ISO 14492 §6.2.6)
 #[derive(Clone, Debug)]
-pub struct EncodeOptions {
+pub struct EncodeOptions<S = StopCheck> {
     columns: u32,
     black_is_1: bool,
     end_of_block: bool,
     rows_are_byte_aligned: bool,
     msb_first: bool,
-    stop: StopCheck,
+    stop: S,
 }
 
 impl EncodeOptions {
@@ -176,7 +176,9 @@ impl EncodeOptions {
             stop: StopCheck::none(),
         }
     }
+}
 
+impl<S> EncodeOptions<S> {
     /// Configure packed-input bit polarity for
     /// [`Group4Encoder::encode_packed_row`] and [`encode_packed`].
     ///
@@ -217,12 +219,20 @@ impl EncodeOptions {
         self
     }
 
-    /// Attach a cooperative cancellation check polled before each row and on
-    /// [`Group4Encoder::finish`] / [`Group4Encoder::try_finish`].
-    #[inline]
-    pub fn with_stop(mut self, stop: StopCheck) -> Self {
-        self.stop = stop;
-        self
+    /// Replace the cancellation check with an owned [`StopCheck`] or a
+    /// closure that can borrow local state. See [`Stop`] for an example.
+    /// Checked before each row and on [`Group4Encoder::finish`] or
+    /// [`Group4Encoder::try_finish`].
+    #[must_use]
+    pub fn with_stop<T: Stop>(self, stop: T) -> EncodeOptions<T> {
+        EncodeOptions {
+            columns: self.columns,
+            black_is_1: self.black_is_1,
+            end_of_block: self.end_of_block,
+            rows_are_byte_aligned: self.rows_are_byte_aligned,
+            msb_first: self.msb_first,
+            stop,
+        }
     }
 
     /// Configured image width in pixels.
@@ -595,19 +605,19 @@ fn encode_2d_row_fast(
 /// dec.next_row().unwrap().unwrap().pack(&mut out);
 /// assert_eq!(out, [0b1111_0000, 0b1100_0000]);
 /// ```
-pub struct Group4Encoder {
-    options: EncodeOptions,
+pub struct Group4Encoder<S = StopCheck> {
+    options: EncodeOptions<S>,
     writer: FastBitWriter,
     reference: Vec<u32>,
     current: Vec<u32>,
     rows_encoded: u32,
 }
 
-impl Group4Encoder {
+impl<S: Stop> Group4Encoder<S> {
     /// Create a new Group 4 encoder with the given [`EncodeOptions`].
     ///
     /// Returns [`EncodeError::ZeroWidth`] if `options.columns() == 0`.
-    pub fn new(options: EncodeOptions) -> Result<Self, EncodeError> {
+    pub fn new(options: EncodeOptions<S>) -> Result<Self, EncodeError> {
         Self::with_buffer(Vec::new(), options)
     }
 
@@ -624,7 +634,7 @@ impl Group4Encoder {
     /// a partial byte.
     ///
     /// Returns [`EncodeError::ZeroWidth`] if `options.columns() == 0`.
-    pub fn with_buffer(buffer: Vec<u8>, options: EncodeOptions) -> Result<Self, EncodeError> {
+    pub fn with_buffer(buffer: Vec<u8>, options: EncodeOptions<S>) -> Result<Self, EncodeError> {
         if options.columns == 0 {
             return Err(EncodeError::ZeroWidth);
         }
@@ -774,7 +784,7 @@ impl Group4Encoder {
     /// partial byte.
     ///
     /// If you passed a reusable buffer via [`Self::with_buffer`] and need to
-    /// reclaim it when a [`StopCheck`] or allocation error fires during
+    /// reclaim it on cancellation or an allocation error during
     /// finalization, use [`Self::try_finish`].
     pub fn finish(self) -> Result<Vec<u8>, EncodeError> {
         self.try_finish().map_err(|(_, err)| err)
@@ -839,7 +849,7 @@ impl Group4Encoder {
 
     /// Borrow the active [`EncodeOptions`].
     #[inline]
-    pub fn options(&self) -> &EncodeOptions {
+    pub fn options(&self) -> &EncodeOptions<S> {
         &self.options
     }
 }
@@ -849,10 +859,10 @@ impl Group4Encoder {
 ///
 /// Reads `rows * options.packed_row_len()` bytes from the start of `data`.
 /// Returns [`EncodeError::ShortRow`] if `data` is shorter than that.
-pub fn encode_packed(
+pub fn encode_packed<S: Stop>(
     data: &[u8],
     rows: u32,
-    options: EncodeOptions,
+    options: EncodeOptions<S>,
 ) -> Result<Vec<u8>, EncodeError> {
     if options.columns == 0 {
         return Err(EncodeError::ZeroWidth);
